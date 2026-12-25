@@ -1,0 +1,611 @@
+package nats
+
+import jsontree
+import octets
+import std.format
+import std.parse
+import std.text
+import std.time
+import vec
+
+// How long a stream keeps its messages, besides its limits.
+enum Retention {
+    // It keeps them until a limit is reached.
+    Limits
+    // It keeps them until all consumers have worked on them.
+    Interest
+    // It keeps them until one consumer has worked on them.
+    Work
+}
+
+// A stream, which keeps the messages of some subjects.
+struct StreamConfig {
+    // Holds the name, without dots and spaces.
+    Name String
+    // Holds the subjects, which may have wildcards.
+    Subjects vec.Vec<String>
+    // Tells how long messages stay.
+    Retention Retention
+    // Tells that messages live in memory and not on a disk.
+    IsInMemory bool
+    // Holds how many messages stay at most, or 0 for no limit.
+    MaxMessages u64
+    // Holds how many bytes stay at most, or 0 for no limit.
+    MaxBytes u64
+    // Holds how many messages of each subject stay at most, or 0 for no limit.
+    MaxPerSubject u64
+    // Holds how old messages get, or zero for no limit.
+    MaxAge time.Duration
+    // Tells that a full stream refuses new messages. Otherwise it drops the
+    // oldest.
+    RefusesNew bool
+    // Holds how many servers keep the stream.
+    Copies u64
+}
+
+// What a stream holds.
+struct StreamInfo {
+    // Holds the name.
+    Name String
+    // Holds how many messages there are.
+    Messages u64
+    // Holds how many bytes they take.
+    Bytes u64
+    // Holds the number of the first message.
+    First u64
+    // Holds the number of the last message.
+    Last u64
+    // Holds how many consumers there are.
+    Consumers u64
+}
+
+// What the server says about a message that a stream has taken.
+struct Stored {
+    // Holds the name of the stream.
+    Stream String
+    // Holds the number of the message.
+    Sequence u64
+    // Tells that the stream has had a message with the same id before.
+    IsDuplicate bool
+}
+
+// Which message of a stream comes first.
+enum Start {
+    // The first that is there.
+    First
+    // Only those that come from now on.
+    New
+    // The last one.
+    Last
+    // The last one of each subject.
+    LastOfEach
+    // The one with this number.
+    At(sequence u64)
+}
+
+// A consumer, which knows what of a stream was worked on. Many clients may
+// share one.
+struct ConsumerConfig {
+    // Holds the name, without dots and spaces.
+    Name String
+    // Holds the subject of the messages it wants, or nothing for all.
+    Subject String
+    // Tells where it starts.
+    Start Start
+    // Holds how long a client may work on a message before another one gets it.
+    Patience time.Duration
+    // Holds how often a message is given at most, or 0 for no limit.
+    MaxAttempts u64
+    // Holds how many messages may be in work at once.
+    MaxOpen u64
+    // Holds when the server forgets the consumer that nobody uses, or zero
+    // for never.
+    Idle time.Duration
+}
+
+// A message out of a stream. It must be confirmed.
+struct Delivery {
+    // Holds the message.
+    Message Message
+    // Holds its number in the stream.
+    Sequence u64
+    // Counts how often it was given, starting at 1.
+    Attempt u64
+    // Holds how many messages wait behind it.
+    Left u64
+
+    // Returns another one with the same contents.
+    fn Copy(self) Delivery {
+        Delivery {
+            Message = self.Message.Copy()
+            Sequence = self.Sequence
+            Attempt = self.Attempt
+            Left = self.Left
+        }
+    }
+}
+
+// Makes settings for a stream on a disk, without limits.
+fn NewStream(name String, subject String) StreamConfig {
+    var subjects = vec.New<String>()
+    subjects.Push(text.Copy(subject))
+    StreamConfig {
+        Name = text.Copy(name)
+        Subjects = subjects
+        Retention = .Limits
+        IsInMemory = false
+        MaxMessages = 0
+        MaxBytes = 0
+        MaxPerSubject = 0
+        MaxAge = time.Seconds(0)
+        RefusesNew = false
+        Copies = 1
+    }
+}
+
+// Makes settings for a consumer that gets all messages, each until it is
+// confirmed. A client has 30 seconds to do so.
+fn NewConsumer(name String) ConsumerConfig {
+    ConsumerConfig {
+        Name = text.Copy(name)
+        Subject = ""
+        Start = .First
+        Patience = time.Seconds(30)
+        MaxAttempts = 0
+        MaxOpen = 1000
+        Idle = time.Seconds(0)
+    }
+}
+
+methods Handle {
+    // Makes a stream. When there is one with this name and the same settings,
+    // that is fine too.
+    fn MakeStream(self, config StreamConfig) Task<Result<StreamInfo, Error>> {
+        const fault = streamFault(config)
+        const path = "STREAM.CREATE." + config.Name
+        spawn streamInfo(self.Clone(), $path, streamBody(config), $fault)
+    }
+
+    // Changes the settings of a stream.
+    fn ChangeStream(
+        self,
+        config StreamConfig
+    ) Task<Result<StreamInfo, Error>> {
+        const fault = streamFault(config)
+        const path = "STREAM.UPDATE." + config.Name
+        spawn streamInfo(self.Clone(), $path, streamBody(config), $fault)
+    }
+
+    // Tells what a stream holds.
+    fn StreamOf(self, name String) Task<Result<StreamInfo, Error>> {
+        const path = "STREAM.INFO." + name
+        spawn streamInfo(self.Clone(), $path, "", nameFault(name))
+    }
+
+    // Removes a stream with all its messages.
+    fn DropStream(self, name String) Task<Result<void, Error>> {
+        const path = "STREAM.DELETE." + name
+        spawn order(self.Clone(), $path, "", nameFault(name))
+    }
+
+    // Removes all messages of a stream.
+    fn Purge(self, stream String) Task<Result<void, Error>> {
+        const path = "STREAM.PURGE." + stream
+        spawn order(self.Clone(), $path, "", nameFault(stream))
+    }
+
+    // Makes a consumer of a stream, or changes it.
+    fn MakeConsumer(
+        self,
+        stream String,
+        config ConsumerConfig
+    ) Task<Result<void, Error>> {
+        const fault = consumerFault(stream, config)
+        const path = "CONSUMER.DURABLE.CREATE." + stream + "." + config.Name
+        spawn order(self.Clone(), $path, consumerBody(stream, config), $fault)
+    }
+
+    // Removes a consumer.
+    fn DropConsumer(
+        self,
+        stream String,
+        name String
+    ) Task<Result<void, Error>> {
+        const path = "CONSUMER.DELETE." + stream + "." + name
+        spawn order(self.Clone(), $path, "", pairFault(stream, name))
+    }
+
+    // Publishes a message and waits until a stream has it. A stream takes a
+    // message with the same `id` only once within two minutes, so it is safe
+    // to try again; an empty one is no id.
+    fn Store(self, message Message, id String) Task<Result<Stored, Error>> {
+        var copy = message.Copy()
+        if id != "" {
+            const name = "Nats-Msg-Id"
+            copy.Headers.Push(Header { Name = name Value = text.Copy(id) })
+        }
+        spawn store(self.Clone(), $copy)
+    }
+
+    // Takes messages for a consumer, `count` at most. It waits for the first
+    // ones as long as `patience`, and not at all when that is zero. Confirm
+    // each of them with `Done`.
+    fn Fetch(
+        self,
+        stream String,
+        consumer String,
+        count usize,
+        patience time.Duration
+    ) Task<Result<vec.Vec<Delivery>, Error>> {
+        const fault = fetchFault(stream, consumer, count)
+        const subject = apiSubject(
+            "CONSUMER.MSG.NEXT." + stream + "." + consumer
+        )
+        const data = octets.FromText(fetchBody(count, patience))
+        const message = NewMessage(subject, data)
+        spawn fetch(self.Clone(), $message, count, patience, $fault)
+    }
+
+    // Tells that a message was worked on, and waits until the server knows.
+    fn Done(self, delivery Delivery) Task<Result<void, Error>> {
+        spawn confirm(self.Clone(), answerTo(delivery, "+ACK"))
+    }
+
+    // Gives a message back, to be given again after some time.
+    fn Again(
+        self,
+        delivery Delivery,
+        after time.Duration
+    ) Task<Result<void, Error>> {
+        const wait = format.I64(after.Nanoseconds())
+        const words = "-NAK {\"delay\": " + wait + "}"
+        spawn confirm(self.Clone(), answerTo(delivery, words))
+    }
+
+    // Tells that a message will never be worked on. Nobody gets it again.
+    fn Never(self, delivery Delivery) Task<Result<void, Error>> {
+        spawn confirm(self.Clone(), answerTo(delivery, "+TERM"))
+    }
+
+    // Asks for more time to work on a message.
+    fn Working(self, delivery Delivery) Task<Result<void, Error>> {
+        spawn confirm(self.Clone(), answerTo(delivery, "+WPI"))
+    }
+}
+
+fn apiSubject(path String) String {
+    "$JS.API." + path
+}
+
+fn usualWait() time.Duration {
+    time.Seconds(10)
+}
+
+fn answerTo(delivery Delivery, words String) Message {
+    NewMessage(delivery.Message.ReplyTo, octets.FromText(words))
+}
+
+// Tells what is wrong with the name of a stream or a consumer.
+fn nameFault(name String) String {
+    const fault = subjectFault(name, false)
+    if fault != "" return "the name is not usable: " + fault
+    const data = octets.FromText(name)
+    if data.Len() > 255 return "the name is too long"
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        const isPath = byte == 46 || byte == 47 || byte == 92
+        if isPath return "a name has no dots and no slashes"
+        if byte == 42 || byte == 62 return "a name has no wildcards"
+        at += 1
+    }
+    ""
+}
+
+fn pairFault(stream String, name String) String {
+    const fault = nameFault(stream)
+    if fault != "" return fault
+    nameFault(name)
+}
+
+fn streamFault(config StreamConfig) String {
+    var out = nameFault(config.Name)
+    config.Subjects.Each(fn(at usize, one String) void capture(&out) {
+        if out == "" {
+            out = subjectFault(one, true)
+        }
+    })
+    out
+}
+
+fn consumerFault(stream String, config ConsumerConfig) String {
+    const fault = pairFault(stream, config.Name)
+    if fault != "" || config.Subject == "" return fault
+    subjectFault(config.Subject, true)
+}
+
+fn fetchFault(stream String, consumer String, count usize) String {
+    if count == 0 return "no messages are wanted"
+    pairFault(stream, consumer)
+}
+
+fn finished(&writer jsontree.Writer) String {
+    const out = writer.Finish() else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn addNumber(&out jsontree.Writer, name String, value i64) void {
+    out.Key(name)
+    out.Integer(value)
+}
+
+// Adds a limit, where none is -1.
+fn addLimit(&out jsontree.Writer, name String, value u64) void {
+    const none i64 = -1
+    if value == 0 {
+        addNumber(&out, name, none)
+        return
+    }
+    addNumber(&out, name, octets.Signed(value))
+}
+
+fn retentionName(retention Retention) String {
+    match retention {
+        Limits: "limits"
+        Interest: "interest"
+        Work: "workqueue"
+    }
+}
+
+fn streamBody(config StreamConfig) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    addWord(&out, "name", config.Name)
+    out.Key("subjects")
+    out.StartList()
+    config.Subjects.Each(fn(at usize, one String) void capture(&out) {
+        out.String(one)
+    })
+    out.End()
+    addWord(&out, "retention", retentionName(config.Retention))
+    addWord(&out, "storage", pick(config.IsInMemory, "memory", "file"))
+    addWord(&out, "discard", pick(config.RefusesNew, "new", "old"))
+    addLimit(&out, "max_msgs", config.MaxMessages)
+    addLimit(&out, "max_bytes", config.MaxBytes)
+    addLimit(&out, "max_msgs_per_subject", config.MaxPerSubject)
+    addNumber(&out, "max_age", config.MaxAge.Nanoseconds())
+    addNumber(&out, "num_replicas", octets.Signed(config.Copies))
+    out.Key("allow_direct")
+    out.Bool(true)
+    out.End()
+    finished(&out)
+}
+
+fn pick(isFirst bool, first String, second String) String {
+    if isFirst return text.Copy(first)
+    text.Copy(second)
+}
+
+fn startName(start Start) String {
+    match start {
+        First: "all"
+        New: "new"
+        Last: "last"
+        LastOfEach: "last_per_subject"
+        At(sequence): "by_start_sequence"
+    }
+}
+
+fn consumerBody(stream String, config ConsumerConfig) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    addWord(&out, "stream_name", stream)
+    out.Key("config")
+    out.StartMap()
+    addWord(&out, "durable_name", config.Name)
+    addWord(&out, "ack_policy", "explicit")
+    addWord(&out, "deliver_policy", startName(config.Start))
+    match config.Start {
+        At(sequence): {
+            addNumber(&out, "opt_start_seq", octets.Signed(sequence))
+        }
+        _: {}
+    }
+    addWord(&out, "filter_subject", config.Subject)
+    addNumber(&out, "ack_wait", config.Patience.Nanoseconds())
+    addLimit(&out, "max_deliver", config.MaxAttempts)
+    addNumber(&out, "max_ack_pending", octets.Signed(config.MaxOpen))
+    const idle = config.Idle.Nanoseconds()
+    if idle > 0 {
+        addNumber(&out, "inactive_threshold", idle)
+    }
+    out.End()
+    out.End()
+    finished(&out)
+}
+
+fn fetchBody(count usize, patience time.Duration) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    addNumber(&out, "batch", octets.Signed(u64.From(count)))
+    const wait = patience.Nanoseconds()
+    if wait > 0 {
+        addNumber(&out, "expires", wait)
+    } else {
+        out.Key("no_wait")
+        out.Bool(true)
+    }
+    out.End()
+    finished(&out)
+}
+
+// Reads an answer of the server, or the problem that it tells.
+fn documentOf(message Message) Result<jsontree.Document, Error> {
+    const words = message.Data.Text() else {
+        return .Err(.Protocol)
+    }
+    const found = jsontree.Parse(words) else {
+        return .Err(.Protocol)
+    }
+    if found.Find("error").IsSome() {
+        return .Err(.Stream(problem = Problem {
+            Code = numberAt(found, "error.code", 0)
+            Number = numberAt(found, "error.err_code", 0)
+            Message = textAt(found, "error.description")
+        }))
+    }
+    .Ok(found)
+}
+
+task ask(
+    $handle Handle,
+    $path String,
+    $body String,
+    $fault String
+) Result<Message, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const message = NewMessage(apiSubject(path), octets.FromText(body))
+    const asking = handle.Request(message, usualWait())
+    const asked = $asking.wait()
+    asked
+}
+
+task order(
+    $handle Handle,
+    $path String,
+    $body String,
+    $fault String
+) Result<void, Error> {
+    const asking = spawn ask($handle, $path, $body, $fault)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    match documentOf(answer) {
+        Ok(found): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+task streamInfo(
+    $handle Handle,
+    $path String,
+    $body String,
+    $fault String
+) Result<StreamInfo, Error> {
+    const asking = spawn ask($handle, $path, $body, $fault)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    const found = documentOf(answer) else reason {
+        return .Err(reason)
+    }
+    .Ok(StreamInfo {
+        Name = textAt(found, "config.name")
+        Messages = numberAt(found, "state.messages", 0)
+        Bytes = numberAt(found, "state.bytes", 0)
+        First = numberAt(found, "state.first_seq", 0)
+        Last = numberAt(found, "state.last_seq", 0)
+        Consumers = numberAt(found, "state.consumer_count", 0)
+    })
+}
+
+task store($handle Handle, $message Message) Result<Stored, Error> {
+    const asking = handle.Request(message, usualWait())
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    const found = documentOf(answer) else reason {
+        return .Err(reason)
+    }
+    .Ok(Stored {
+        Stream = textAt(found, "stream")
+        Sequence = numberAt(found, "seq", 0)
+        IsDuplicate = isTrue(found, "duplicate")
+    })
+}
+
+task confirm($handle Handle, $message Message) Result<void, Error> {
+    const asking = handle.Request(message, usualWait())
+    const asked = $asking.wait()
+    match asked {
+        Ok(answer): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+task fetch(
+    $handle Handle,
+    $message Message,
+    count usize,
+    patience time.Duration,
+    $fault String
+) Result<vec.Vec<Delivery>, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    // The server ends the question by itself; this is for a lost one.
+    const wait = waitOf(patience) + waitOf(usualWait())
+    const jobs = handle.jobs.clone()
+    const asking = spawn askAll($jobs, $message, count, wait, true)
+    const asked = $asking.wait()
+    const messages = asked else reason {
+        return .Err(reason)
+    }
+    var out = vec.New<Delivery>()
+    var isWhole = true
+    messages.Each(fn(at usize, one Message) void capture(&out, &isWhole) {
+        match deliveryOf(one) {
+            Some(delivery): out.Push($delivery)
+            None: {
+                isWhole = false
+            }
+        }
+    })
+    if !isWhole return .Err(.Protocol)
+    .Ok(out)
+}
+
+// Reads the subject for answers, which tells what the server knows about the
+// message. Its parts are `$JS.ACK`, the stream, the consumer, the attempt, the
+// number in the stream and for the consumer, the time, and how many are left.
+// Newer servers put a domain and an account before the stream.
+fn deliveryOf(message Message) Option<Delivery> {
+    if !text.StartsWith(message.ReplyTo, "$JS.ACK.") return .None
+    const parts = cutAtDots(message.ReplyTo)
+    const count = parts.Len()
+    if count < 9 || count == 10 return .None
+    var from usize = 4
+    if count > 9 {
+        from = 6
+    }
+    const attempt = parse.U64(partAt(parts, from)) else {
+        return .None
+    }
+    const sequence = parse.U64(partAt(parts, from + 1)) else {
+        return .None
+    }
+    const left = parse.U64(partAt(parts, from + 4)) else {
+        return .None
+    }
+    .Some(Delivery {
+        Message = message.Copy()
+        Sequence = sequence
+        Attempt = attempt
+        Left = left
+    })
+}
+
+fn cutAtDots(subject String) vec.Vec<String> {
+    const data = octets.FromText(subject)
+    var out = vec.New<String>()
+    var at usize = 0
+    while at <= data.Len() {
+        const end = partEnd(data, at)
+        out.Push(textIn(data, at, end))
+        at = end + 1
+    }
+    out
+}

@@ -1,0 +1,131 @@
+package nats
+
+import jsontree
+import octets
+import std.parse
+import std.text
+import vec
+
+// What the server says about itself.
+struct info {
+    isSecure bool
+    isKeeping bool
+    largest u64
+    // Holds other servers that belong together with this one.
+    others vec.Vec<place>
+}
+
+struct place {
+    host String
+    port u64
+}
+
+fn copyPlace(from place) place {
+    place { host = text.Copy(from.host) port = from.port }
+}
+
+fn infoOf(words String) Option<info> {
+    const found = jsontree.Parse(words) else {
+        return .None
+    }
+    var others = vec.New<place>()
+    const list = found.Find("connect_urls") else {
+        return .Some(infoWith(found, $others))
+    }
+    found.Each(list, fn(one jsontree.Node) void capture(&others, found) {
+        const address = found.TextOf(one)
+        match placeOf(address) {
+            Some(known): others.Push($known)
+            None: {}
+        }
+    })
+    .Some(infoWith(found, $others))
+}
+
+fn infoWith(from jsontree.Document, $others vec.Vec<place>) info {
+    info {
+        isSecure = isTrue(from, "tls_required")
+        isKeeping = isTrue(from, "jetstream")
+        largest = numberAt(from, "max_payload", 1048576)
+        others = others
+    }
+}
+
+fn isTrue(from jsontree.Document, path String) bool {
+    const out = from.Bool(path) else {
+        return false
+    }
+    out
+}
+
+fn numberAt(from jsontree.Document, path String, usual u64) u64 {
+    const out = from.Integer(path) else {
+        return usual
+    }
+    if out < 0 return usual
+    octets.Unsigned(out)
+}
+
+fn textAt(from jsontree.Document, path String) String {
+    const out = from.String(path) else {
+        return ""
+    }
+    out
+}
+
+// Reads `host:port`, where the host may be `[::1]`.
+fn placeOf(address String) Option<place> {
+    const data = octets.FromText(address)
+    var at = data.Len()
+    while at > 0 && data.At(at - 1) != 58 {
+        at -= 1
+    }
+    if at < 2 return .None
+    const port = parse.U64(textIn(data, at, data.Len())) else {
+        return .None
+    }
+    var start usize = 0
+    var end = at - 1
+    if data.At(0) == 91 && data.At(end - 1) == 93 {
+        start = 1
+        end -= 1
+    }
+    .Some(place { host = textIn(data, start, end) port = port })
+}
+
+fn connectLine(config Config) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    out.Key("verbose")
+    out.Bool(false)
+    out.Key("pedantic")
+    out.Bool(false)
+    out.Key("tls_required")
+    out.Bool(config.Secure.IsSome())
+    addWord(&out, "name", config.Name)
+    addWord(&out, "lang", "foundation")
+    addWord(&out, "version", "0.1.0")
+    out.Key("protocol")
+    out.Integer(1)
+    out.Key("headers")
+    out.Bool(true)
+    out.Key("no_responders")
+    out.Bool(true)
+    out.Key("echo")
+    out.Bool(!config.IsDeaf)
+    addWord(&out, "user", config.User)
+    addWord(&out, "pass", config.Password)
+    addWord(&out, "auth_token", config.Token)
+    out.End()
+    const words = out.Finish() else reason {
+        panic(reason)
+    }
+    "CONNECT " + words + "\r\nPING\r\n"
+}
+
+fn addWord(&out jsontree.Writer, name String, value String) void {
+    if value != "" {
+        out.Key(name)
+        out.String(value)
+    }
+}

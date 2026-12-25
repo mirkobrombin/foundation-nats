@@ -1,0 +1,250 @@
+package nats
+
+import octets
+import std.format
+import std.parse
+import std.text
+import vec
+
+// A name and a value that go along with a message.
+struct Header {
+    // Holds the name. Several headers may have the same one.
+    Name String
+    // Holds the value.
+    Value String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Header {
+        Header { Name = text.Copy(self.Name) Value = text.Copy(self.Value) }
+    }
+}
+
+// A message to or from the server.
+struct Message {
+    // Holds the subject, such as `orders.new`.
+    Subject String
+    // Holds the subject for answers, or nothing.
+    ReplyTo String
+    // Holds the headers.
+    Headers vec.Vec<Header>
+    // Holds the bytes.
+    Data octets.Octets
+    // Holds the number of the subscription that it came by, or 0.
+    Subscription u64
+
+    // Returns another one with the same contents.
+    fn Copy(self) Message {
+        var headers = vec.New<Header>()
+        self.Headers.Each(fn(at usize, one Header) void capture(&headers) {
+            headers.Push(one.Copy())
+        })
+        Message {
+            Subject = text.Copy(self.Subject)
+            ReplyTo = text.Copy(self.ReplyTo)
+            Headers = headers
+            Data = self.Data.Copy()
+            Subscription = self.Subscription
+        }
+    }
+
+    // Returns the first header of this name. Capital letters matter.
+    fn Header(self, name String) Option<String> {
+        var out Option<String> = .None
+        self.Headers.Each(
+            fn(at usize, one Header) void capture(&out, name) {
+                if out.IsNone() && text.Equal(one.Name, name) {
+                    out = .Some(text.Copy(one.Value))
+                }
+            }
+        )
+        out
+    }
+}
+
+// Makes a message without headers. Its other fields can be set afterwards.
+fn NewMessage(subject String, data octets.Octets) Message {
+    Message {
+        Subject = text.Copy(subject)
+        ReplyTo = ""
+        Headers = vec.New<Header>()
+        Data = data.Copy()
+        Subscription = 0
+    }
+}
+
+// Tells what is wrong with a subject, or nothing. Wildcards are for those who
+// listen.
+fn subjectFault(subject String, isPattern bool) String {
+    const data = octets.FromText(subject)
+    if data.IsEmpty() return "there is no subject"
+    if data.Len() > 2048 return "the subject is too long"
+    var at usize = 0
+    while at <= data.Len() {
+        const end = partEnd(data, at)
+        const fault = partFault(data, at, end, isPattern)
+        if fault != "" return fault
+        at = end + 1
+    }
+    ""
+}
+
+fn partEnd(data octets.Octets, start usize) usize {
+    const out = data.Find(46, start) else {
+        return data.Len()
+    }
+    out
+}
+
+fn partFault(
+    data octets.Octets,
+    start usize,
+    end usize,
+    isPattern bool
+) String {
+    if start == end return "a part of the subject is empty"
+    var at = start
+    while at < end {
+        const byte = data.At(at)
+        if byte <= 32 || byte == 127 return "the subject holds a space"
+        at += 1
+    }
+    const first = data.At(start)
+    const isWild = end - start == 1 && (first == 42 || first == 62)
+    if !isWild return ""
+    if !isPattern return "a subject to publish to has no wildcards"
+    if first == 62 && end < data.Len() return "`>` must be the last part"
+    ""
+}
+
+fn messageFault(message Message) String {
+    const fault = subjectFault(message.Subject, false)
+    if fault != "" return fault
+    if message.ReplyTo != "" {
+        const other = subjectFault(message.ReplyTo, false)
+        if other != "" return other
+    }
+    var out = ""
+    message.Headers.Each(fn(at usize, one Header) void capture(&out) {
+        if !isHeader(one) {
+            out = "a header holds what it must not"
+        }
+    })
+    out
+}
+
+fn isHeader(header Header) bool {
+    const name = octets.FromText(header.Name)
+    if name.IsEmpty() return false
+    var at usize = 0
+    while at < name.Len() {
+        const byte = name.At(at)
+        if byte <= 32 || byte == 58 || byte > 126 return false
+        at += 1
+    }
+    const value = octets.FromText(header.Value)
+    value.Find(10, 0).IsNone() && value.Find(13, 0).IsNone()
+}
+
+// Adds a message as the server wants it.
+fn addMessage(&out octets.Octets, message Message, replyTo String) void {
+    var start = message.Subject + " "
+    if replyTo != "" {
+        start += replyTo + " "
+    }
+    var all = octets.New()
+    if message.Headers.Len() > 0 {
+        all.AddText("NATS/1.0\r\n")
+        message.Headers.Each(fn(at usize, one Header) void capture(&all) {
+            all.AddText(one.Name + ": " + one.Value + "\r\n")
+        })
+        all.AddText("\r\n")
+        out.AddText("HPUB " + start + sizeOfText(all) + " ")
+    } else {
+        out.AddText("PUB " + start)
+    }
+    all.Add(message.Data)
+    out.AddText(sizeOfText(all) + "\r\n")
+    out.Add(all)
+    out.AddText("\r\n")
+}
+
+fn sizeOfText(data octets.Octets) String {
+    format.U64(u64.From(data.Len()))
+}
+
+// What a header block says first: a status when it is no message of somebody.
+struct status {
+    code u64
+    words String
+}
+
+// Reads the block of headers in front of a message.
+fn readHeaders(
+    data octets.Octets,
+    &into vec.Vec<Header>
+) Option<status> {
+    var at usize = 0
+    var isFirst = true
+    var out = status { code = 0 words = "" }
+    while at < data.Len() {
+        const end = data.Find(13, at) else {
+            return .None
+        }
+        if isFirst {
+            const line = textIn(data, at, end)
+            if !text.StartsWith(line, "NATS/1.0") return .None
+            out = statusOf(data, at + 8, end)
+        } else {
+            if end > at && !addHeader(data, at, end, &into) return .None
+        }
+        isFirst = false
+        at = end + 2
+    }
+    .Some(out)
+}
+
+fn statusOf(data octets.Octets, start usize, end usize) status {
+    const none = status { code = 0 words = "" }
+    if start + 4 > end return none
+    const code = parse.U64(textIn(data, start + 1, start + 4)) else {
+        return none
+    }
+    status { code = code words = trimmed(data, start + 4, end) }
+}
+
+fn addHeader(
+    data octets.Octets,
+    start usize,
+    end usize,
+    &into vec.Vec<Header>
+) bool {
+    const sign = data.Find(58, start) else {
+        return false
+    }
+    if sign >= end return false
+    into.Push(Header {
+        Name = textIn(data, start, sign)
+        Value = trimmed(data, sign + 1, end)
+    })
+    true
+}
+
+fn trimmed(data octets.Octets, start usize, end usize) String {
+    var from = start
+    var to = end
+    while from < to && data.At(from) == 32 {
+        from += 1
+    }
+    while to > from && data.At(to - 1) == 32 {
+        to -= 1
+    }
+    textIn(data, from, to)
+}
+
+fn textIn(data octets.Octets, start usize, end usize) String {
+    const part = data.Part(start, end)
+    const out = part.Text() else {
+        return part.Hex()
+    }
+    out
+}

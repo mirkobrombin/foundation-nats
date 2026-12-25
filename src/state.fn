@@ -1,0 +1,669 @@
+package nats
+
+import keeper
+import octets
+import std.concurrent
+import std.format
+import std.parse
+import std.text
+import std.time
+import stream
+import vec
+
+// What the client tells its reader.
+enum Event {
+    // Holds a message that belongs to a subscription.
+    Arrived(message Message)
+    // The server did not like something, such as a subject that this client
+    // must not use.
+    Problem(reason String)
+    // The connection is lost, and the client tries to get it back.
+    Lost(reason String)
+    // The connection is there again, and so are the subscriptions. Messages in
+    // between are gone, unless a stream has kept them.
+    Back
+}
+
+// What somebody wants to be done.
+enum wish {
+    Publish(message Message)
+    Ask(question question)
+    Subscribe(subscription subscription)
+    Unsubscribe(id u64)
+    Flush
+}
+
+// A message with answers.
+struct question {
+    message Message
+    // Holds how many answers are wanted at most.
+    count usize
+    // Holds when nobody waits any more, in nanoseconds.
+    until u64
+    // Tells that the answers keep subjects of their own, as those out of a
+    // stream do. Then they are known by a subscription for this question.
+    isOwn bool
+}
+
+struct subscription {
+    id u64
+    subject String
+    queue String
+}
+
+@concurrent.Transferable()
+struct job {
+    wish wish
+    reply Sender<outcome>
+}
+
+struct outcome {
+    result Result<found, Error>
+}
+
+// What has come of a job: a number, or messages.
+struct found {
+    number u64
+    messages vec.Vec<Message>
+}
+
+// A question that has no answer yet, or not all.
+@concurrent.Transferable()
+struct pending {
+    token String
+    left usize
+    until u64
+    isOwn bool
+    messages vec.Vec<Message>
+    reply Sender<outcome>
+}
+
+// All that is known about the talk with a server.
+@concurrent.Transferable()
+struct state implements keeper.Talk<job, Event, outcome, info> {
+    config Config
+    info info
+    // Holds the start of the subjects for answers to this client.
+    inbox String
+    lastId u64
+    subscriptions vec.Vec<subscription>
+    questions vec.Vec<pending>
+    // Holds who waits for the next answers to `PING`, in order.
+    pings vec.Vec<Option<Sender<outcome>>>
+    events vec.Vec<Event>
+    ready vec.Vec<keeper.Due<outcome>>
+    written vec.Vec<Sender<outcome>>
+
+    fn Connect(self) Task<Result<keeper.Fresh<info>, String>> {
+        var others = vec.New<place>()
+        self.info.others.Each(fn(at usize, one place) void capture(&others) {
+            others.Push(copyPlace(one))
+        })
+        spawn reconnect(self.config.Copy(), $others)
+    }
+
+    fn Resume(&self, $word info, &out octets.Octets) Event {
+        self.info = word
+        self.addInbox(&out)
+        self.subscriptions.Each(
+            fn(at usize, one subscription) void capture(&out) {
+                out.AddText(subscribeLine(one))
+            }
+        )
+        .Back
+    }
+
+    fn Read(
+        &self,
+        &line stream.Stream,
+        room usize,
+        &out octets.Octets
+    ) Option<String> {
+        while self.events.Len() < room {
+            const next = takeLine(&line)
+            match next {
+                Nothing: {
+                    return .None
+                }
+                Wrong: {
+                    return .Some(Reason(.Protocol))
+                }
+                Line(words): {
+                    if !self.enter(words, &out) {
+                        return .Some(Reason(.Protocol))
+                    }
+                }
+                Came(arrival): self.enterMessage($arrival, &out)
+            }
+        }
+        .None
+    }
+
+    fn Start(&self, $job job, &out octets.Octets) void {
+        const job { wish reply } = job
+        match wish {
+            Publish(message): self.publish(message, $reply, &out)
+            Ask(question): self.ask($question, $reply, &out)
+            Subscribe(subscription): {
+                self.lastId += 1
+                const id = self.lastId
+                var known = subscription
+                known.id = id
+                out.AddText(subscribeLine(known))
+                self.subscriptions.Push($known)
+                self.give($reply, number(id))
+            }
+            Unsubscribe(id): {
+                self.forget(id)
+                out.AddText("UNSUB " + format.U64(id) + "\r\n")
+                self.give($reply, number(0))
+            }
+            Flush: {
+                out.AddText("PING\r\n")
+                self.pings.Push(.Some(reply))
+            }
+        }
+    }
+
+    fn Ask(&self, &out octets.Octets) void {
+        out.AddText("PING\r\n")
+        self.pings.Push(.None)
+    }
+
+    fn Event(&self) Option<Event> {
+        self.events.Remove(0)
+    }
+
+    fn Answer(&self) Option<keeper.Due<outcome>> {
+        self.ready.Remove(0)
+    }
+
+    fn Written(&self, fault Option<stream.Error>) void {
+        while !self.written.IsEmpty() {
+            const reply = self.written.Remove(0) else {
+                return
+            }
+            self.give($reply, orFault(number(0), fault))
+        }
+    }
+
+    // Answers do not come over another connection, so whoever waits is told.
+    fn Lost(&self, loss keeper.Loss) keeper.Verdict<Event> {
+        const pings = replace self.pings with vec.New<
+        Option<Sender<outcome>>
+        >()
+        var left = pings
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            match next {
+                Some(reply): self.give($reply, lost())
+                None: {}
+            }
+        }
+        const questions = replace self.questions with vec.New<pending>()
+        var open = questions
+        while !open.IsEmpty() {
+            const next = open.Remove(0) else {
+                break
+            }
+            const pending {
+                token
+                left as rest
+                until
+                isOwn
+                messages
+                reply
+            } = next
+            self.give($reply, lost())
+        }
+        const event = Event.Lost(reason = keeper.Reason(loss))
+        keeper.Verdict<Event> { Event = event IsLast = false }
+    }
+
+    fn Leave(&self, &out octets.Octets) void {}
+
+    fn Terms(self) keeper.Terms {
+        keeper.Terms {
+            Silence = self.config.Silence
+            Patience = self.config.Timeout
+            Room = 256
+        }
+    }
+
+    fn IsBusy(self) bool {
+        const now = nowIs()
+        var out = false
+        self.questions.Each(fn(at usize, one pending) void capture(&out, now) {
+            out = out || one.until > now
+        })
+        self.pings.Each(
+            fn(at usize, one Option<Sender<outcome>>) void capture(&out) {
+                out = out || one.IsSome()
+            }
+        )
+        out
+    }
+}
+
+fn nowIs() u64 {
+    time.MonotonicNow().Nanoseconds()
+}
+
+fn number(value u64) outcome {
+    const found = found { number = value messages = vec.New<Message>() }
+    outcome { result = .Ok(found) }
+}
+
+fn failure($error Error) outcome {
+    outcome { result = .Err(error) }
+}
+
+fn lost() outcome {
+    failure(.Network(reason = .Closed))
+}
+
+fn orFault($answer outcome, fault Option<stream.Error>) outcome {
+    match fault {
+        Some(reason): failure(.Network(reason = stream.CopyError(reason)))
+        None: answer
+    }
+}
+
+fn subscribeLine(from subscription) String {
+    var out = "SUB " + from.subject + " "
+    if from.queue != "" {
+        out += from.queue + " "
+    }
+    out + format.U64(from.id) + "\r\n"
+}
+
+// What stands at the start of the bytes that have come.
+enum taken {
+    Line(words String)
+    Came(arrival arrival)
+    // There are not enough bytes.
+    Nothing
+    Wrong
+}
+
+// A message, and the status in its headers.
+struct arrival {
+    message Message
+    status status
+}
+
+fn takeLine(&line stream.Stream) taken {
+    const end = line.Held.Find(10, line.From) else {
+        // What the server says about itself may be long.
+        if line.Len() > 1048576 return .Wrong
+        return .Nothing
+    }
+    const size = end - line.From
+    if size == 0 || line.At(size - 1) != 13 return .Wrong
+    const words = textIn(line.Held, line.From, end - 1)
+    const parts = partsOf(words)
+    const isPlain = isFirst(parts, "MSG")
+    if !isPlain && !isFirst(parts, "HMSG") {
+        line.Skip(size + 1)
+        return .Line(words = words)
+    }
+    takeMessage(&line, size + 1, parts, isPlain)
+}
+
+fn isFirst(parts vec.Vec<String>, word String) bool {
+    partAt(parts, 0) == word
+}
+
+// Cuts a line at its spaces.
+fn partsOf(line String) vec.Vec<String> {
+    const data = octets.FromText(line)
+    var out = vec.New<String>()
+    var at usize = 0
+    while at < data.Len() {
+        var end = data.Len()
+        match data.Find(32, at) {
+            Some(place): {
+                end = place
+            }
+            None: {}
+        }
+        if end > at {
+            out.Push(textIn(data, at, end))
+        }
+        at = end + 1
+    }
+    out
+}
+
+fn partAt(parts vec.Vec<String>, place usize) String {
+    const out = parts.At(place, text.Copy) else {
+        return ""
+    }
+    out
+}
+
+fn sizeAt(parts vec.Vec<String>, place usize) Option<usize> {
+    const size = parse.U64(partAt(parts, place)) else {
+        return .None
+    }
+    if size > 1073741824 return .None
+    .Some(usize.From(size))
+}
+
+// Takes a message, whose line has a subject, the number of the subscription,
+// a subject for answers if there is one, the size of the headers if there are
+// some, and the size of all.
+fn takeMessage(
+    &line stream.Stream,
+    start usize,
+    parts vec.Vec<String>,
+    isPlain bool
+) taken {
+    var fixed usize = 5
+    if isPlain {
+        fixed = 4
+    }
+    const count = parts.Len()
+    if count != fixed && count != fixed + 1 return .Wrong
+    const size = sizeAt(parts, count - 1) else {
+        return .Wrong
+    }
+    var block usize = 0
+    if !isPlain {
+        const found = sizeAt(parts, count - 2) else {
+            return .Wrong
+        }
+        block = found
+    }
+    const id = parse.U64(partAt(parts, 2)) else {
+        return .Wrong
+    }
+    if block > size return .Wrong
+    if line.Len() < start + size + 2 return .Nothing
+    const after = start + size
+    if line.At(after) != 13 || line.At(after + 1) != 10 return .Wrong
+    line.Skip(start)
+    const head = line.Take(block)
+    const data = line.Take(size - block)
+    line.Skip(2)
+    var headers = vec.New<Header>()
+    const status = readHeaders(head, &headers) else {
+        return .Wrong
+    }
+    var replyTo = ""
+    if count > fixed {
+        replyTo = partAt(parts, 3)
+    }
+    const message = Message {
+        Subject = partAt(parts, 1)
+        ReplyTo = replyTo
+        Headers = headers
+        Data = data
+        Subscription = id
+    }
+    .Came(arrival = arrival { message = message status = status })
+}
+
+methods state {
+    fn give(&self, $reply Sender<outcome>, $answer outcome) void {
+        self.ready.Push(keeper.Due<outcome> { Reply = reply Answer = answer })
+    }
+
+    // Asks for the answers to all questions of this client. They come by the
+    // subscription 0, which nobody else has.
+    fn addInbox(self, &out octets.Octets) void {
+        out.AddText("SUB " + self.inbox + "* 0\r\n")
+    }
+
+    // Takes in a line that is no message.
+    fn enter(&self, line String, &out octets.Octets) bool {
+        if line == "PING" {
+            out.AddText("PONG\r\n")
+            return true
+        }
+        if line == "PONG" {
+            const next = self.pings.Remove(0) else {
+                return true
+            }
+            match next {
+                Some(reply): self.give($reply, number(0))
+                None: {}
+            }
+            return true
+        }
+        if text.StartsWith(line, "-ERR") {
+            self.events.Push(.Problem(reason = problemOf(line)))
+            return true
+        }
+        if text.StartsWith(line, "INFO ") {
+            const found = infoOf(afterInfo(line)) else {
+                return false
+            }
+            self.info = found
+            return true
+        }
+        line == "+OK"
+    }
+
+    fn enterMessage(&self, $arrival arrival, &out octets.Octets) void {
+        const arrival { message status } = arrival
+        const id = message.Subscription
+        if id > firstOwn() {
+            const token = format.U64(id - firstOwn())
+            self.enterAnswer($message, status, token, &out)
+            return
+        }
+        if id > 0 {
+            self.events.Push(.Arrived(message = message))
+            return
+        }
+        const size = octets.FromText(self.inbox).Len()
+        const subject = octets.FromText(message.Subject)
+        if subject.Len() <= size return
+        const token = textIn(subject, size, subject.Len())
+        self.enterAnswer($message, status, token, &out)
+    }
+
+    fn place(self, token String) Option<usize> {
+        var out Option<usize> = .None
+        self.questions.Each(
+            fn(at usize, one pending) void capture(&out, token) {
+                if text.Equal(one.token, token) {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    // Takes in an answer, and gives all when they are complete.
+    fn enterAnswer(
+        &self,
+        $message Message,
+        status status,
+        token String,
+        &out octets.Octets
+    ) void {
+        const place = self.place(token) else {
+            // It came too late.
+            return
+        }
+        // A sign that a stream still works on it.
+        if status.code == 100 return
+        const found = self.questions.Remove(place) else {
+            return
+        }
+        const pending {
+            token as name
+            left
+            until
+            isOwn
+            messages
+            reply
+        } = found
+        const isLast = status.code > 0 || left <= 1
+        if isLast && isOwn {
+            out.AddText(ownEnd(name))
+        }
+        if status.code > 0 {
+            self.give($reply, endOf(status, $messages))
+            return
+        }
+        var all = messages
+        all.Push($message)
+        if left <= 1 {
+            const done = found { number = 0 messages = all }
+            self.give($reply, outcome { result = .Ok(done) })
+            return
+        }
+        self.questions.Push(pending {
+            token = name
+            left = left - 1
+            until = until
+            isOwn = isOwn
+            messages = all
+            reply = reply
+        })
+    }
+
+    fn fault(self, message Message) String {
+        const size = u64.From(message.Data.Len())
+        if size <= self.info.largest return ""
+        "the message is too large for the server"
+    }
+
+    fn publish(
+        &self,
+        message Message,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        const fault = self.fault(message)
+        if fault != "" {
+            self.give($reply, failure(.Unusable(reason = fault)))
+            return
+        }
+        addMessage(&out, message, message.ReplyTo)
+        self.written.Push($reply)
+    }
+
+    fn ask(
+        &self,
+        $question question,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        self.forgetLate(&out)
+        const question { message count until isOwn } = question
+        const fault = self.fault(message)
+        if fault != "" {
+            self.give($reply, failure(.Unusable(reason = fault)))
+            return
+        }
+        self.lastId += 1
+        const token = format.U64(self.lastId)
+        const replyTo = self.inbox + token
+        if isOwn {
+            const id = format.U64(firstOwn() + self.lastId)
+            // The inbox has an end of its own here, or answers came twice.
+            out.AddText("SUB " + ownSubject(replyTo) + " " + id + "\r\n")
+            addMessage(&out, message, ownSubject(replyTo))
+        } else {
+            addMessage(&out, message, replyTo)
+        }
+        self.questions.Push(pending {
+            token = token
+            left = count
+            until = until
+            isOwn = isOwn
+            messages = vec.New<Message>()
+            reply = reply
+        })
+    }
+
+    // Forgets questions for which nobody waits any more.
+    fn forgetLate(&self, &out octets.Octets) void {
+        const now = nowIs()
+        var at usize = 0
+        while at < self.questions.Len() {
+            var isLate = false
+            discard self.questions.Visit(
+                at,
+                fn(one pending) void capture(&isLate, &out, now) {
+                    isLate = one.until <= now
+                    if isLate && one.isOwn {
+                        out.AddText(ownEnd(one.token))
+                    }
+                }
+            )
+            if isLate {
+                discard self.questions.Remove(at)
+            } else {
+                at += 1
+            }
+        }
+    }
+
+    fn forget(&self, id u64) void {
+        var place Option<usize> = .None
+        self.subscriptions.Each(
+            fn(at usize, one subscription) void capture(&place, id) {
+                if one.id == id {
+                    place = .Some(at)
+                }
+            }
+        )
+        const at = place else {
+            return
+        }
+        discard self.subscriptions.Remove(at)
+    }
+}
+
+// Subscriptions with larger numbers belong to questions.
+fn firstOwn() u64 {
+    1099511627776
+}
+
+fn ownSubject(replyTo String) String {
+    replyTo + ".own"
+}
+
+// Ends the subscription of a question.
+fn ownEnd(token String) String {
+    const id = parse.U64(token) else {
+        return ""
+    }
+    "UNSUB " + format.U64(firstOwn() + id) + "\r\n"
+}
+
+fn afterInfo(line String) String {
+    const data = octets.FromText(line)
+    textIn(data, 5, data.Len())
+}
+
+// Returns the words of `-ERR 'words'`.
+fn problemOf(line String) String {
+    const data = octets.FromText(line)
+    const start = data.Find(39, 0) else {
+        return text.Copy(line)
+    }
+    const end = data.Find(39, start + 1) else {
+        return text.Copy(line)
+    }
+    textIn(data, start + 1, end)
+}
+
+// Tells what a status means to somebody who waits. When a stream has no more
+// messages, those that came are all.
+fn endOf(status status, $messages vec.Vec<Message>) outcome {
+    if status.code == 503 return failure(.Nobody)
+    const isEmpty = status.code == 404 || status.code == 408
+    if isEmpty || !messages.IsEmpty() {
+        const found = found { number = 0 messages = messages }
+        return outcome { result = .Ok(found) }
+    }
+    failure(.Refused(reason = text.Copy(status.words)))
+}

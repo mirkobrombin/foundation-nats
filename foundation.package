@@ -1,0 +1,16 @@
+format foundation.package/v1
+name nats
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency fakeserver ^0.1.1 registry foundation
+dependency jsontree ^0.1.1 registry foundation
+dependency keeper ^0.1.1 registry foundation
+dependency octets ^0.1.2 registry foundation
+dependency rand ^0.1.0 registry foundation
+dependency stream ^0.1.3 registry foundation
+dependency tls ^0.1.0 registry foundation
+dependency uri ^0.1.2 registry foundation
+dependency vec ^0.1.2 registry foundation

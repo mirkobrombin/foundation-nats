@@ -1,0 +1,311 @@
+package nats
+
+import fakeserver
+import octets
+import std.text
+import std.time
+import vec
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn configOf(port u64) Config {
+    var out = At("127.0.0.1")
+    out.Port = port
+    out.Timeout = time.Seconds(5)
+    out
+}
+
+// Lets the client in. The name of its inbox is chance, so it is skipped.
+fn welcome(&script fakeserver.Script) void {
+    script.SendText("INFO {\"max_payload\":64,\"jetstream\":true}\r\n")
+    script.ExpectText(connectLine(configOf(1)))
+    script.SendText("PONG\r\n")
+    skipInbox(&script)
+}
+
+fn skipInbox(&script fakeserver.Script) void {
+    script.ExpectText("SUB _INBOX.")
+    script.Skip(32)
+    script.ExpectText(".* 0\r\n")
+}
+
+fn opened(port u64) Client {
+    const opening = Open(configOf(port))
+    const out = $opening.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn did($doing Task<Result<void, Error>>) String {
+    match $doing.wait() {
+        Ok: ""
+        Err(reason): Reason(reason)
+    }
+}
+
+fn numberOf($doing Task<Result<u64, Error>>) u64 {
+    const out = $doing.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn message(subject String, data String) Message {
+    NewMessage(subject, octets.FromText(data))
+}
+
+fn lineOf(event Event) String {
+    match event {
+        Arrived(message): arrivedLine(message)
+        Problem(reason): "problem " + reason
+        Lost(reason): "lost"
+        Back: "back"
+    }
+}
+
+fn arrivedLine(message Message) String {
+    var out = message.Subject + "=" + textOf(message.Data)
+    message.Headers.Each(fn(at usize, one Header) void capture(&out) {
+        out += "," + one.Name + ":" + one.Value
+    })
+    out
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return data.Hex()
+    }
+    out
+}
+
+task collect($events Receiver<Event>, count usize) String {
+    var out = ""
+    var left = count
+    while left > 0 {
+        const received = events.receive()
+        const event = received else {
+            return out + "end"
+        }
+        out += lineOf(event) + "; "
+        left -= 1
+    }
+    out
+}
+
+test "subjects" {
+    expect(subjectFault("a.b", false) == "")
+    expect(subjectFault("a.*.b", true) == "")
+    expect(subjectFault("a.>", true) == "")
+    expect(subjectFault("a*.b", false) == "")
+    expect(subjectFault("", true) != "")
+    expect(subjectFault("a..b", true) != "")
+    expect(subjectFault("a.", true) != "")
+    expect(subjectFault("a b", true) != "")
+    expect(subjectFault("a\r\nPUB b", true) != "")
+    expect(subjectFault("a.*", false) != "")
+    expect(subjectFault("a.>.b", true) != "")
+    expect(nameFault("ORDERS") == "")
+    expect(nameFault("a.b") != "")
+    expect(nameFault("a/b") != "")
+    expect(nameFault("a*") != "")
+}
+
+test "addresses" {
+    const plain = FromAddress("nats://anna:secret@example.com:4333") else {
+        panic("no address")
+    }
+    expect(plain.Host == "example.com")
+    expect(plain.Port == 4333)
+    expect(plain.User == "anna")
+    expect(plain.Password == "secret")
+    expect(plain.Secure.IsNone())
+    const safe = FromAddress("tls://word@example.com") else {
+        panic("no address")
+    }
+    expect(safe.Port == 4222)
+    expect(safe.Token == "word")
+    expect(safe.Secure.IsSome())
+    expect(FromAddress("http://example.com").IsNone())
+    const place = placeOf("[::1]:4222") else {
+        panic("no place")
+    }
+    expect(place.host == "::1")
+    expect(place.port == 4222)
+    expect(placeOf("nothing").IsNone())
+}
+
+test "headers" {
+    var one = message("a", "data")
+    one.Headers.Push(Header { Name = "A" Value = "1" })
+    one.Headers.Push(Header { Name = "A" Value = "" })
+    var out = octets.New()
+    addMessage(&out, one, "b")
+    const head = "NATS/1.0\r\nA: 1\r\nA: \r\n\r\n"
+    expect(textOf(out) == "HPUB a b 23 27\r\n" + head + "data\r\n")
+    expect(messageFault(one) == "")
+    one.Headers.Push(Header { Name = "A" Value = "1\r\nB: 2" })
+    expect(messageFault(one) != "")
+    var headers = vec.New<Header>()
+    const line = "NATS/1.0 408 Request Timeout\r\n"
+    const block = octets.FromText(line + "B:c \r\n\r\n")
+    const status = readHeaders(block, &headers) else {
+        panic("no headers")
+    }
+    expect(status.code == 408)
+    expect(status.words == "Request Timeout")
+    expect(headers.Len() == 1)
+    var others = vec.New<Header>()
+    expect(readHeaders(octets.FromText("HTTP/1.1\r\n"), &others).IsNone())
+    expect(readHeaders(octets.FromText("NATS/1.0"), &others).IsNone())
+}
+
+test "messages come and go" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    script.ExpectText("SUB a.* 1\r\n")
+    script.ExpectText("SUB b crew 2\r\n")
+    script.ExpectText("PUB a.b back 2\r\nhi\r\n")
+    script.SendText("MSG a.b 1 back 2\r\nhi\r\nPING\r\n")
+    script.SendText("HMSG b 2 17 19\r\nNATS/1.0\r\nX:y\r\n\r\nho\r\n")
+    script.SendText("-ERR 'Permissions Violation'\r\n")
+    script.ExpectText("PONG\r\n")
+    script.ExpectText("UNSUB 1\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    expect(numberOf(Handle.Subscribe("a.*", "")) == 1)
+    expect(numberOf(Handle.Subscribe("b", "crew")) == 2)
+    var sent = message("a.b", "hi")
+    sent.ReplyTo = "back"
+    expect(did(Handle.Publish(sent)) == "")
+    const reading = spawn collect($Events, 3)
+    const line = $reading.wait()
+    expect(line == "a.b=hi; b=ho,X:y; problem Permissions Violation; ")
+    expect(did(Handle.Unsubscribe(1)) == "")
+    expect($Done.wait() == "")
+    discard Running
+}
+
+test "what is refused before it is sent" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    var large = octets.New()
+    large.Resize(65, 65)
+    const fault = did(Handle.Publish(NewMessage("a", large)))
+    expect(fault == "the message is too large for the server")
+    expect(did(Handle.Publish(message("a.*", ""))) != "")
+    expect(did(Handle.Publish(message("a\r\nPUB b 0", ""))) != "")
+    expect(did(Handle.Purge("a.b")) != "")
+    discard Events
+    discard Running
+    discard Done
+}
+
+test "a server that refuses" {
+    var script = fakeserver.NewScript()
+    script.SendText("INFO {}\r\n")
+    script.ExpectText(connectLine(configOf(1)))
+    script.SendText("-ERR 'Authorization Violation'\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const opening = Open(configOf(Port))
+    match $opening.wait() {
+        Ok(client): panic("it did not refuse")
+        Err(reason): expect(Reason(reason) == "Authorization Violation")
+    }
+    discard Done
+}
+
+test "a lost connection comes back with its subscriptions" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    script.ExpectText("SUB a 1\r\n")
+    script.Leave()
+    welcome(&script)
+    script.ExpectText("SUB a 1\r\n")
+    script.SendText("MSG a 1 2\r\nhi\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    expect(numberOf(Handle.Subscribe("a", "")) == 1)
+    const reading = spawn collect($Events, 3)
+    expect($reading.wait() == "lost; back; a=hi; ")
+    discard Running
+    expect($Done.wait() == "")
+}
+
+test "deliveries" {
+    var one = message("orders.a", "x")
+    one.ReplyTo = "$JS.ACK.ORDERS.work.2.7.3.1700000000000000000.5"
+    const old = deliveryOf(one) else {
+        panic("no delivery")
+    }
+    expect(old.Attempt == 2)
+    expect(old.Sequence == 7)
+    expect(old.Left == 5)
+    one.ReplyTo = "$JS.ACK._.hash.ORDERS.work.1.8.3.1700000000000000000.4.x"
+    const later = deliveryOf(one) else {
+        panic("no delivery")
+    }
+    expect(later.Attempt == 1)
+    expect(later.Sequence == 8)
+    expect(later.Left == 4)
+    one.ReplyTo = "$JS.ACK.ORDERS"
+    expect(deliveryOf(one).IsNone())
+}
+
+test "settings of streams and consumers" {
+    var stream = NewStream("S", "s.>")
+    stream.MaxAge = time.Seconds(2)
+    stream.MaxMessages = 5
+    const first = "{\"name\":\"S\",\"subjects\":[\"s.>\"],"
+    const kind = "\"retention\":\"limits\",\"storage\":\"file\","
+    const limits = "\"discard\":\"old\",\"max_msgs\":5,\"max_bytes\":-1,"
+    const more = "\"max_msgs_per_subject\":-1,\"max_age\":2000000000,"
+    const last = "\"num_replicas\":1,\"allow_direct\":true}"
+    expect(streamBody(stream) == first + kind + limits + more + last)
+    var consumer = NewConsumer("c")
+    consumer.Start = .At(sequence = 9)
+    const body = consumerBody("S", consumer)
+    expect(text.Contains(body, "\"opt_start_seq\":9"))
+    expect(text.Contains(body, "\"ack_policy\":\"explicit\""))
+    expect(fetchBody(3, time.Seconds(0)) == "{\"batch\":3,\"no_wait\":true}")
+}
+
+test "problems of streams" {
+    const words = "{\"error\":{\"code\":404,\"err_code\":10059,"
+    const answer = message("a", words + "\"description\":\"not found\"}}")
+    match documentOf(answer) {
+        Ok(found): panic("it is no problem")
+        Err(reason): {
+            expect(Number(reason) == 10059)
+            expect(Reason(reason) == "not found")
+        }
+    }
+    match documentOf(message("a", "no json")) {
+        Ok(found): panic("it is no answer")
+        Err(reason): expect(Number(reason) == 0)
+    }
+}
+
+test "a message that is longer than it says" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    script.SendText("MSG a 1 2\r\nhi!\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    const reading = spawn collect($Events, 1)
+    expect($reading.wait() == "lost; ")
+    discard Handle
+    discard Running
+    discard Done
+}

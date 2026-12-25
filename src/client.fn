@@ -1,0 +1,371 @@
+package nats
+
+import keeper
+import octets
+import rand
+import std.concurrent
+import std.text
+import std.time
+import stream
+import tls
+import vec
+
+// Asks things from several tasks, which share the connection.
+@concurrent.Transferable()
+struct Handle {
+    jobs Sender<job>
+
+    // Returns another handle to the same client, for another task.
+    fn Clone(self) Handle {
+        Handle { jobs = self.jobs.clone() }
+    }
+
+    // Publishes a message to all who listen to its subject. It is done when
+    // the message was sent; nobody tells whether it has arrived. While the
+    // connection is lost it waits.
+    fn Publish(self, message Message) Task<Result<void, Error>> {
+        const fault = messageFault(message)
+        if fault != "" return spawn refuse($fault)
+        const wish = wish.Publish(message = message.Copy())
+        spawn finish(self.jobs.clone(), $wish)
+    }
+
+    // Publishes a message and waits for one answer.
+    fn Request(
+        self,
+        message Message,
+        patience time.Duration
+    ) Task<Result<Message, Error>> {
+        const fault = messageFault(message)
+        const copy = message.Copy()
+        spawn request(self.jobs.clone(), $copy, $fault, patience)
+    }
+
+    // Listens to a subject. `*` stands for one part of it, and a last `>` for
+    // all the rest. Of those with the same `queue`, only one gets each
+    // message; with an empty one, all do. Returns the number of the
+    // subscription, which its messages carry.
+    fn Subscribe(self, subject String, queue String) Task<Result<u64, Error>> {
+        var fault = subjectFault(subject, true)
+        if fault == "" && queue != "" {
+            fault = subjectFault(queue, false)
+        }
+        const wanted = subscription {
+            id = 0
+            subject = text.Copy(subject)
+            queue = text.Copy(queue)
+        }
+        spawn subscribe(self.jobs.clone(), $wanted, $fault)
+    }
+
+    // Ends a subscription. Messages that are on their way still come.
+    fn Unsubscribe(self, subscription u64) Task<Result<void, Error>> {
+        spawn finish(self.jobs.clone(), .Unsubscribe(id = subscription))
+    }
+
+    // Waits until the server has worked on all that was sent before. After it,
+    // nobody can miss a subscription any more.
+    fn Flush(self) Task<Result<void, Error>> {
+        spawn finish(self.jobs.clone(), .Flush)
+    }
+}
+
+task refuse($reason String) Result<void, Error> {
+    .Err(.Unusable(reason = reason))
+}
+
+// Hands a job to the client and waits for what comes of it, as long as
+// `patience` in nanoseconds, or for ever when it is zero.
+task hand(
+    $jobs Sender<job>,
+    $wish wish,
+    patience u64
+) Result<found, Error> {
+    const Channel { sender receiver } = channel<outcome>(1)
+    const sent = jobs.send(job { wish = wish reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    var limit = patience
+    if limit == 0 {
+        limit = 1000000000000000000
+    }
+    var isLate = false
+    var got Option<outcome> = .None
+    select {
+        const one = receiver.receive(): {
+            got = .Some(one)
+        }
+        timeout limit: {
+            isLate = true
+        }
+        else error: {}
+    }
+    // The handle stays here until now, so that the client does not end before.
+    discard jobs
+    if isLate return .Err(.Late)
+    const found = got else {
+        return .Err(.Gone)
+    }
+    const outcome { result } = found
+    result
+}
+
+task finish($jobs Sender<job>, $wish wish) Result<void, Error> {
+    const handing = spawn hand($jobs, $wish, 0)
+    const handed = $handing.wait()
+    match handed {
+        Ok(found): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+task subscribe(
+    $jobs Sender<job>,
+    $wanted subscription,
+    $fault String
+) Result<u64, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const wish = wish.Subscribe(subscription = wanted)
+    const handing = spawn hand($jobs, $wish, 0)
+    const handed = $handing.wait()
+    match handed {
+        Ok(found): .Ok(found.number)
+        Err(reason): .Err(reason)
+    }
+}
+
+fn waitOf(patience time.Duration) u64 {
+    const all = patience.Nanoseconds()
+    if all < 1 return 1
+    octets.Unsigned(all)
+}
+
+// Asks a question that may have several answers.
+task askAll(
+    $jobs Sender<job>,
+    $message Message,
+    count usize,
+    wait u64,
+    isOwn bool
+) Result<vec.Vec<Message>, Error> {
+    const question = question {
+        message = message
+        count = count
+        until = nowIs() + wait
+        isOwn = isOwn
+    }
+    const handing = spawn hand($jobs, .Ask(question = question), wait)
+    const handed = $handing.wait()
+    const all = handed else reason {
+        return .Err(reason)
+    }
+    const found { number messages } = all
+    .Ok(messages)
+}
+
+task request(
+    $jobs Sender<job>,
+    $message Message,
+    $fault String,
+    patience time.Duration
+) Result<Message, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const wait = waitOf(patience)
+    const asking = spawn askAll($jobs, $message, 1, wait, false)
+    const asked = $asking.wait()
+    const answers = asked else reason {
+        return .Err(reason)
+    }
+    var all = answers
+    const first = all.Pop() else {
+        return .Err(.Protocol)
+    }
+    .Ok(first)
+}
+
+// Speaks to one server over one connection, and gets it back when it is lost.
+struct Client {
+    // Asks things. Give other tasks a clone of it.
+    Handle Handle
+    // Gives messages and news about the connection, in order. When nobody
+    // takes them the client stops reading, and the server may end the
+    // connection after a while. Dropping it ends the client.
+    Events Receiver<Event>
+    // Holds the tasks behind the client. Keep it as long as you need them.
+    Running own Running
+}
+
+// The tasks behind a client.
+struct Running {
+    inner own keeper.Running
+
+    // Waits until all handles are gone and all was sent.
+    fn Wait($self) Task<void> {
+        const Running { inner } = self
+        inner.Wait()
+    }
+}
+
+// Connects to a server. Later on the client connects again by itself, also to
+// other servers of the same cluster.
+fn Open(config Config) Task<Result<Client, Error>> {
+    spawn open(config.Copy())
+}
+
+task open($config Config) Result<Client, Error> {
+    const entering = spawn enter(config.Copy())
+    const entered = $entering.wait()
+    const start = entered else reason {
+        return .Err(reason)
+    }
+    const keeper.Fresh { Line Word } = start
+    const source = rand.FromSystem() else reason {
+        return .Err(.Unusable(reason = reason))
+    }
+    var random = source
+    const name = nameOf(random.Next(), random.Next())
+    const state = state {
+        config = config
+        info = Word
+        inbox = "_INBOX." + name + "."
+        lastId = 0
+        subscriptions = vec.New<subscription>()
+        questions = vec.New<pending>()
+        pings = vec.New<Option<Sender<outcome>>>()
+        events = vec.New<Event>()
+        ready = vec.New<keeper.Due<outcome>>()
+        written = vec.New<Sender<outcome>>()
+    }
+    var hello = octets.New()
+    state.addInbox(&hello)
+    const kept = keeper.Keep<state, job, Event, outcome, info>(
+        $state,
+        $Line,
+        $hello
+    )
+    const keeper.Kept { Jobs Events Running } = kept
+    .Ok(Client {
+        Handle = Handle { jobs = Jobs }
+        Events = Events
+        Running = own Running { inner = Running }
+    })
+}
+
+// Makes a name that no other client has.
+fn nameOf(first u64, second u64) String {
+    var out = octets.New()
+    out.PushBig(first, 8)
+    out.PushBig(second, 8)
+    out.Hex()
+}
+
+// Tries the server of the settings, and then the others that belong to it.
+task reconnect(
+    $config Config,
+    $others vec.Vec<place>
+) Result<keeper.Fresh<info>, String> {
+    const first = spawn enter(config.Copy())
+    const entered = $first.wait()
+    const reason = match entered {
+        Ok(start): {
+            return .Ok(start)
+        }
+        Err(why): Reason(why)
+    }
+    var at usize = 0
+    while at < others.Len() {
+        const place = others.At(at, copyPlace) else {
+            break
+        }
+        var next = config.Copy()
+        next.Host = text.Copy(place.host)
+        next.Port = place.port
+        const trying = spawn enter($next)
+        const tried = $trying.wait()
+        match tried {
+            Ok(start): {
+                return .Ok(start)
+            }
+            Err(why): {}
+        }
+        at += 1
+    }
+    .Err(reason)
+}
+
+// Connects, and waits until the server knows the client.
+task enter($config Config) Result<keeper.Fresh<info>, Error> {
+    const dialing = stream.Dial(config.target())
+    const dialed = $dialing.wait()
+    const plain = dialed else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const greeting = plain.Line(1048576)
+    const greeted = $greeting.wait()
+    const first = greeted else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const stream.Line { Stream Data } = first
+    const words = textIn(Data, 0, Data.Len())
+    if !text.StartsWith(words, "INFO ") return .Err(.Protocol)
+    const info = infoOf(afterInfo(words)) else {
+        return .Err(.Protocol)
+    }
+    const securing = spawn secured($Stream, copySecure(config.Secure))
+    const done = $securing.wait()
+    const line = done else reason {
+        return .Err(.Network(reason = reason))
+    }
+    if info.isSecure && !line.IsSecure() {
+        return .Err(.Unusable(reason = "the server wants TLS"))
+    }
+    var hello = octets.New()
+    hello.AddText(connectLine(config))
+    const writing = line.Write($hello)
+    const written = $writing.wait()
+    const asked = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const waiting = spawn accepted($asked)
+    const waited = $waiting.wait()
+    const after = waited else reason {
+        return .Err(reason)
+    }
+    .Ok(keeper.Fresh<info> { Line = after Word = info })
+}
+
+task secured(
+    $line own stream.Stream,
+    $config Option<tls.Config>
+) Result<own stream.Stream, stream.Error> {
+    const wanted = config else {
+        return .Ok(line)
+    }
+    // More bytes before TLS starts could come from somebody in between.
+    if line.Len() > 0 return .Err(.Closed)
+    const securing = line.SecureTo($wanted)
+    const done = $securing.wait()
+    done
+}
+
+task accepted(
+    $start own stream.Stream
+) Result<own stream.Stream, Error> {
+    var current = start
+    while true {
+        const reading = current.Line(1048576)
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(.Network(reason = reason))
+        }
+        const stream.Line { Stream Data } = next
+        const words = textIn(Data, 0, Data.Len())
+        if words == "PONG" return .Ok(Stream)
+        if text.StartsWith(words, "-ERR") {
+            return .Err(.Refused(reason = problemOf(words)))
+        }
+        current = Stream
+    }
+    .Err(.Protocol)
+}

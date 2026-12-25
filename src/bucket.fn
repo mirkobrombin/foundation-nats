@@ -1,0 +1,162 @@
+package nats
+
+import octets
+import std.format
+import std.parse
+import std.text
+import std.time
+
+// A store of keys and values that lives in a stream. Take one with
+// `Handle.Bucket`.
+struct Bucket {
+    handle Handle
+    name String
+
+    // Returns another one for the same store, for another task.
+    fn Clone(self) Bucket {
+        Bucket { handle = self.handle.Clone() name = text.Copy(self.name) }
+    }
+
+    // Returns the value of a key, or nothing when there is none.
+    fn Get(self, key String) Task<Result<Option<Entry>, Error>> {
+        spawn getEntry(self.Clone(), text.Copy(key))
+    }
+
+    // Sets the value of a key. Returns its number.
+    fn Put(self, key String, value octets.Octets) Task<Result<u64, Error>> {
+        const message = self.message(key, value)
+        spawn putEntry(self.handle.Clone(), $message, keyFault(key))
+    }
+
+    // Sets the value of a key only if its last value has this number, or if
+    // there never was one and the number is 0. Otherwise the error has the
+    // number 10071.
+    fn Replace(
+        self,
+        key String,
+        value octets.Octets,
+        last u64
+    ) Task<Result<u64, Error>> {
+        var message = self.message(key, value)
+        message.Headers.Push(Header {
+            Name = "Nats-Expected-Last-Subject-Sequence"
+            Value = format.U64(last)
+        })
+        spawn putEntry(self.handle.Clone(), $message, keyFault(key))
+    }
+
+    // Removes a key.
+    fn Delete(self, key String) Task<Result<u64, Error>> {
+        var message = self.message(key, octets.New())
+        message.Headers.Push(Header { Name = "KV-Operation" Value = "DEL" })
+        spawn putEntry(self.handle.Clone(), $message, keyFault(key))
+    }
+
+    fn message(self, key String, value octets.Octets) Message {
+        NewMessage("$KV." + self.name + "." + key, value)
+    }
+}
+
+// The value of a key.
+struct Entry {
+    // Holds the bytes.
+    Value octets.Octets
+    // Holds the number of the value, which grows with each change.
+    Number u64
+}
+
+methods Handle {
+    // Makes a store of keys and values, or changes it. It keeps the last value
+    // of each key, for `age` or without end when that is zero.
+    fn MakeBucket(self, name String, age time.Duration) Task<
+    Result<Bucket, Error>
+    > {
+        var config = NewStream("KV_" + name, "$KV." + name + ".>")
+        config.MaxPerSubject = 1
+        config.MaxAge = age
+        config.RefusesNew = true
+        spawn makeBucket(self.Bucket(name), $config)
+    }
+
+    // Returns a store of keys and values that is there already.
+    fn Bucket(self, name String) Bucket {
+        Bucket { handle = self.Clone() name = text.Copy(name) }
+    }
+}
+
+fn keyFault(key String) String {
+    subjectFault(key, false)
+}
+
+task makeBucket(
+    $bucket Bucket,
+    $config StreamConfig
+) Result<Bucket, Error> {
+    const making = bucket.handle.MakeStream(config)
+    const made = $making.wait()
+    match made {
+        Ok(known): .Ok(bucket)
+        Err(reason): .Err(reason)
+    }
+}
+
+task putEntry(
+    $handle Handle,
+    $message Message,
+    $fault String
+) Result<u64, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const storing = handle.Store(message, "")
+    const stored = $storing.wait()
+    match stored {
+        Ok(known): .Ok(known.Sequence)
+        Err(reason): .Err(reason)
+    }
+}
+
+task getEntry(
+    $bucket Bucket,
+    $key String
+) Result<Option<Entry>, Error> {
+    const fault = pairOfFaults(nameFault(bucket.name), keyFault(key))
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const path = "DIRECT.GET.KV_" + bucket.name + ".$KV." + bucket.name
+    const message = NewMessage(
+        apiSubject(path + "." + key),
+        octets.New()
+    )
+    const Bucket { handle name } = bucket
+    const asking = spawn askAll(
+        handle.jobs.clone(),
+        $message,
+        1,
+        waitOf(usualWait()),
+        false
+    )
+    const asked = $asking.wait()
+    const messages = asked else reason {
+        return .Err(reason)
+    }
+    var all = messages
+    const found = all.Pop() else {
+        return .Ok(.None)
+    }
+    entryOf(found)
+}
+
+fn pairOfFaults(first String, second String) String {
+    if first != "" return text.Copy(first)
+    text.Copy(second)
+}
+
+fn entryOf(found Message) Result<Option<Entry>, Error> {
+    // The marks of removed keys stay in the stream.
+    if found.Header("KV-Operation").IsSome() return .Ok(.None)
+    const words = found.Header("Nats-Sequence") else {
+        return .Err(.Protocol)
+    }
+    const number = parse.U64(words) else {
+        return .Err(.Protocol)
+    }
+    .Ok(.Some(Entry { Value = found.Data.Copy() Number = number }))
+}

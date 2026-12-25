@@ -1,0 +1,56 @@
+package nats
+
+import std.text
+import stream
+
+// What the server says about a stream or a consumer that cannot be.
+struct Problem {
+    // Holds the code in the manner of HTTP, such as 404.
+    Code u64
+    // Holds the number of the problem, such as 10059 for an unknown stream.
+    Number u64
+    // Holds the message for people.
+    Message String
+}
+
+// Why something was not done.
+enum Error {
+    // The server has refused it. Holds what it said.
+    Refused(reason String)
+    // The server has a problem with a stream or a consumer.
+    Stream(problem Problem)
+    // Nobody answers questions on this subject.
+    Nobody
+    // No answer has come in time.
+    Late
+    // The connection could not be made, or was lost.
+    Network(reason stream.Error)
+    // The server speaks something else.
+    Protocol
+    // It cannot be asked so. Holds what is wrong.
+    Unusable(reason String)
+    // The client has ended.
+    Gone
+}
+
+// Tells why something was not done, for people.
+fn Reason(error Error) String {
+    match error {
+        Refused(reason): text.Copy(reason)
+        Stream(problem): text.Copy(problem.Message)
+        Nobody: "nobody answers here"
+        Late: "no answer has come in time"
+        Network(reason): stream.Reason(reason)
+        Protocol: "the server speaks something else"
+        Unusable(reason): text.Copy(reason)
+        Gone: "the client has ended"
+    }
+}
+
+// Returns the number of a problem with a stream, or 0 for other errors.
+fn Number(error Error) u64 {
+    match error {
+        Stream(problem): problem.Number
+        _: 0
+    }
+}

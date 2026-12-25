@@ -1,0 +1,116 @@
+package nats
+
+import std.text
+import std.time
+import stream
+import tls
+import uri
+
+// Where a server is, and how to speak to it.
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port, which is 4222 most of the time.
+    Port u64
+    // Holds the TLS settings, or nothing for a connection without TLS.
+    Secure Option<tls.Config>
+    // Holds the user, or nothing.
+    User String
+    // Holds the password, or nothing.
+    Password String
+    // Holds the token that some servers want instead of a user.
+    Token String
+    // Holds a name for this client, which the server shows to those who look
+    // after it.
+    Name String
+    // Tells that messages of this client do not come back to it.
+    IsDeaf bool
+    // Holds the longest silence. When there is nothing to say, the client asks
+    // whether the server is still there. It is a minute unless changed.
+    Silence time.Duration
+    // Holds how long to wait for a connection and for answers about it, 30
+    // seconds unless changed.
+    Timeout time.Duration
+
+    // Returns another one with the same contents.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            Secure = copySecure(self.Secure)
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            Token = text.Copy(self.Token)
+            Name = text.Copy(self.Name)
+            IsDeaf = self.IsDeaf
+            Silence = self.Silence
+            Timeout = self.Timeout
+        }
+    }
+
+    fn target(self) stream.Target {
+        var out = stream.To(self.Host, self.Port)
+        out.Timeout = self.Timeout
+        out
+    }
+}
+
+fn copySecure(config Option<tls.Config>) Option<tls.Config> {
+    match config {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+// Makes settings for a server without TLS.
+fn At(host String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 4222
+        Secure = .None
+        User = ""
+        Password = ""
+        Token = ""
+        Name = ""
+        IsDeaf = false
+        Silence = time.Seconds(60)
+        Timeout = time.Seconds(30)
+    }
+}
+
+// Makes settings for a server with TLS, whose certificate is checked.
+fn SecureAt(host String) Config {
+    var out = At(host)
+    out.Secure = .Some(tls.To(host))
+    out
+}
+
+// Reads settings from an address, such as `nats://user:word@host:4222`, or
+// `tls://token@host` with a token instead of a user.
+fn FromAddress(address String) Option<Config> {
+    const found = uri.Parse(address) else {
+        return .None
+    }
+    const isSecure = found.Scheme == "tls"
+    if !isSecure && found.Scheme != "nats" return .None
+    const host = found.Host()
+    if host == "" return .None
+    var out = At(host)
+    if isSecure {
+        out = SecureAt(host)
+    }
+    match found.Port() {
+        Some(port): {
+            out.Port = port
+        }
+        None: {}
+    }
+    const word = found.Password()
+    if word == "" {
+        out.Token = found.Name()
+    } else {
+        out.User = found.Name()
+        out.Password = word
+    }
+    .Some(out)
+}
